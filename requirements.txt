@@ -1,0 +1,8 @@
+aiogram>=3.34,<4
+apscheduler>=3.11,<4
+requests>=2.32,<3
+beautifulsoup4>=4.13,<5
+lxml>=5,<7
+cryptography>=44,<51
+tzdata>=2024.1
+python-dotenv>=1.0,<2
