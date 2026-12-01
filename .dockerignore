@@ -1,0 +1,16 @@
+.git
+.gitignore
+.venv
+__pycache__
+*.py[cod]
+.env
+data
+*.log
+secret.key
+README.md
+ДОКУМЕНТАЦИЯ.md
+DEPLOY.md
+deploy
+tests
+start_bot.bat
+autostart_bot.vbs
