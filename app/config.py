@@ -72,6 +72,7 @@ class Config:
     plan_reminder_time: time = time(12, 0)
     daily_digest_time: time = time(20, 0)
     spot_retry_hours: int = 2
+    credit_attended_threshold: int = 29
 
     @property
     def tzinfo(self) -> ZoneInfo:
@@ -98,4 +99,7 @@ def load_config() -> Config:
         plan_reminder_time=_env_time("PLAN_REMINDER_TIME", "12:00"),
         daily_digest_time=_env_time("DAILY_DIGEST_TIME", "20:00"),
         spot_retry_hours=max(0, _env_int("SPOT_RETRY_HOURS", 2)),
+        credit_attended_threshold=max(
+            0, _env_int("CREDIT_ATTENDED_THRESHOLD", 29)
+        ),
     )

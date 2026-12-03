@@ -1015,7 +1015,24 @@ class BookingManager:
                 has_lessons,
                 self.config.semester_end,
             )
-            await self._notify(tg_id, text, ui.simple_back_kb())
+            threshold = self.config.credit_attended_threshold
+            offer = (
+                threshold > 0
+                and summary.attended >= threshold
+                and self.db.get_plan_enabled(tg_id)
+                and not self.db.notice_sent(tg_id, "credit_offer", "plan")
+            )
+            if offer:
+                text += "\n\n" + ui.credit_offer_text(
+                    summary.attended, threshold
+                )
+            await self._notify(
+                tg_id,
+                text,
+                ui.credit_offer_kb() if offer else ui.simple_back_kb(),
+            )
+            if offer:
+                self.db.mark_notice(tg_id, "credit_offer", "plan")
             self.db.mark_notice(tg_id, today.isoformat(), "digest")
 
     async def _process_plan_locked(

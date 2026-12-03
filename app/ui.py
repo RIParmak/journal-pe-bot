@@ -128,7 +128,8 @@ def help_text() -> str:
         "Каждый день вечером бот присылает только те пары на завтра, на "
         "которые вы записаны, с преподавателем и местом, а также сколько "
         "занятий посещено, пропущено и осталось и результаты за последние "
-        "7 дней.\n\n"
+        "7 дней. После 29 посещённых занятий бот предложит отключить "
+        "автозапись.\n\n"
         "<b>Разовая автозапись</b>\n"
         "Если запись ещё не открыта, в карточке секции появится кнопка "
         "«Автозапись при открытии». Бот попробует записать вас в 00:00 МСК "
@@ -944,6 +945,41 @@ def daily_digest_text(
         lines.append("")
         lines.append("🏁 Семестр завершён, план больше не записывает.")
     return "\n".join(lines)
+
+
+def credit_offer_text(attended: int, threshold: int) -> str:
+    return (
+        "━━━━━━━━━━━━━━\n"
+        f"🎓 Вы посетили {attended} занятий (порог: {threshold}).\n"
+        "Автозапись больше не обязательна — её можно отключить, чтобы бот "
+        "не занимал места на будущие пары.\n"
+        "Уже созданные записи останутся в силе."
+    )
+
+
+def credit_offer_kb() -> InlineKeyboardMarkup:
+    builder = InlineKeyboardBuilder()
+    builder.button(text="⏸ Отключить автозапись", callback_data="cr:off")
+    builder.button(text="Оставить автозапись", callback_data="cr:keep")
+    builder.button(text="🏠 Текущая неделя", callback_data="h")
+    builder.button(text="📌 Мои записи", callback_data="m")
+    builder.adjust(1)
+    return builder.as_markup()
+
+
+def credit_off_done_text() -> str:
+    return (
+        "⏸ <b>Автозапись отключена</b>\n\n"
+        "Бот больше не будет записывать вас по плану. "
+        "Уже созданные записи остались в силе."
+    )
+
+
+def credit_keep_text() -> str:
+    return (
+        "Ок, автозапись продолжит работать.\n\n"
+        "Отключить её можно в любой момент в «🗓 План записи»."
+    )
 
 
 def after_booking_kb(monday: date) -> InlineKeyboardMarkup:

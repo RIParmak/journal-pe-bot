@@ -174,6 +174,8 @@ class BotApp:
         router.callback_query.register(self.cb_plan_delete, F.data == "p:del")
         router.callback_query.register(self.cb_plan_remove, F.data.startswith("p:rm:"))
         router.callback_query.register(self.cb_plan_toggle, F.data == "p:toggle")
+        router.callback_query.register(self.cb_credit_off, F.data == "cr:off")
+        router.callback_query.register(self.cb_credit_keep, F.data == "cr:keep")
         router.callback_query.register(self.cb_home, F.data == "h")
         router.callback_query.register(self.cb_logout, F.data == "logout")
         router.callback_query.register(self.cb_logout_yes, F.data == "L:yes")
@@ -1340,6 +1342,35 @@ class BotApp:
             self.booking.schedule_plan_catch_up(tg_id)
         await callback.answer("План включён" if not enabled else "План выключен")
         await self._edit_plan(callback)
+
+    async def cb_credit_off(self, callback: CallbackQuery) -> None:
+        if await self._require_user_cb(callback) is None:
+            await callback.answer()
+            return
+        self.db.set_plan_enabled(callback.from_user.id, False)
+        await callback.answer("Автозапись отключена")
+        if callback.message is not None:
+            try:
+                await callback.message.edit_reply_markup(reply_markup=None)
+            except TelegramAPIError:
+                pass
+            await callback.message.answer(
+                ui.credit_off_done_text(), reply_markup=ui.simple_back_kb()
+            )
+
+    async def cb_credit_keep(self, callback: CallbackQuery) -> None:
+        if await self._require_user_cb(callback) is None:
+            await callback.answer()
+            return
+        await callback.answer("Оставлено")
+        if callback.message is not None:
+            try:
+                await callback.message.edit_reply_markup(reply_markup=None)
+            except TelegramAPIError:
+                pass
+            await callback.message.answer(
+                ui.credit_keep_text(), reply_markup=ui.simple_back_kb()
+            )
 
     # --- меню, выход ---------------------------------------------------
 

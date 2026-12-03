@@ -20,7 +20,7 @@ from app.journal import (
     parse_setsection_response,
 )
 from app.timeutils import lesson_open_datetime, week_start
-from app.ui import daily_digest_text
+from app.ui import credit_offer_text, daily_digest_text
 
 
 SCHEDULE_HTML = """
@@ -259,6 +259,12 @@ class ParserTests(unittest.TestCase):
             semester_end=date(2026, 12, 26),
         )
         self.assertIn("На завтра вы не записаны", empty)
+
+    def test_credit_offer_text(self) -> None:
+        text = credit_offer_text(29, 29)
+        self.assertIn("29", text)
+        self.assertIn("отключить", text.lower())
+        self.assertIn("останутся в силе", text)
 
 
 class DatabaseTests(unittest.TestCase):

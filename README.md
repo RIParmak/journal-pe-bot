@@ -72,6 +72,7 @@ SEMESTER_END=2026-12-26
 PLAN_REMINDER_TIME=12:00
 DAILY_DIGEST_TIME=20:00
 SPOT_RETRY_HOURS=2
+CREDIT_ATTENDED_THRESHOLD=29
 REQUEST_TIMEOUT=20
 MAX_WORKERS=4
 LOG_LEVEL=INFO
@@ -282,6 +283,14 @@ Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
 Отключить проверку можно в `.env`: `SPOT_RETRY_HOURS=0`. Список активных
 наблюдений виден в `/watch`.
 
+### Когда занятий уже достаточно
+
+После **29 посещённых занятий** бот в ежедневной сводке один раз предлагает
+отключить автозапись: дальше записываться не обязательно, а бот занимал бы
+места на будущие пары. Кнопка «⏸ Отключить автозапись» выключает план; уже
+созданные записи при этом не отменяются. Порог задаётся в `.env`
+(`CREDIT_ATTENDED_THRESHOLD=29`, `0` — выключить предложение).
+
 Время напоминания и сводки задаётся в `.env`:
 
 ```dotenv
@@ -289,6 +298,7 @@ SEMESTER_END=2026-12-26
 PLAN_REMINDER_TIME=12:00
 DAILY_DIGEST_TIME=20:00
 SPOT_RETRY_HOURS=2
+CREDIT_ATTENDED_THRESHOLD=29
 ```
 
 ## Безопасность
