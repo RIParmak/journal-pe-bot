@@ -838,9 +838,9 @@ def daily_digest_text(
     has_lessons: bool = False,
     semester_end: date | None = None,
 ) -> str:
-    lines = ["<b>📊 Физкультура: сводка</b>", f"📅 {today:%d.%m.%Y}", ""]
+    lines = ["📊 Физкультура: сводка", f"📅 {today:%d.%m.%Y}", ""]
 
-    lines.append(f"<b>Завтра, {tomorrow:%d.%m.%Y}</b>")
+    lines.append(f"Завтра, {tomorrow:%d.%m.%Y}")
     if tomorrow_booked is None:
         lines.append("Расписание на завтра пока недоступно.")
     elif not tomorrow_booked:
@@ -851,6 +851,9 @@ def daily_digest_text(
         else:
             lines.append("На завтра вы не записаны.")
     else:
+        lines.append("━━━━━━━━━━━━━━")
+        lines.append("✅ Вы записаны на завтра")
+        lines.append("━━━━━━━━━━━━━━")
         for info in sorted(
             tomorrow_booked, key=lambda item: (item.start, item.title)
         ):
@@ -866,6 +869,7 @@ def daily_digest_text(
                 details.append(f"📍 {esc(info.place)}")
             if details:
                 lines.append("  " + " · ".join(details))
+        lines.append("━━━━━━━━━━━━━━")
 
     upcoming = sorted(
         [
@@ -876,7 +880,7 @@ def daily_digest_text(
         key=lambda item: (item.date, item.start),
     )
     lines.append("")
-    lines.append("<b>Учебный план</b>")
+    lines.append("Учебный план")
     if summary.plan_total:
         lines.append(
             f"Всего по плану: {summary.plan_total} · "
@@ -895,7 +899,7 @@ def daily_digest_text(
 
     if upcoming:
         lines.append("")
-        lines.append("<b>Ближайшие записи</b>")
+        lines.append("Ближайшие записи")
         for item in upcoming[:6]:
             lines.append(
                 f"• {item.date:%d.%m} {item.start} — {esc(item.title)}"
@@ -928,7 +932,7 @@ def daily_digest_text(
         missed_week = len(results) - attended_week
         lines.append("")
         lines.append(
-            f"<b>Результаты за 7 дней</b>: ✅ {attended_week} · ❌ {missed_week}"
+            f"Результаты за 7 дней: ✅ {attended_week} · ❌ {missed_week}"
         )
         for item in results[:8]:
             lines.append(
