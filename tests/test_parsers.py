@@ -6,7 +6,7 @@ from datetime import date, datetime, time
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from app.db import Database
+from app.db import Database, PlanEntry
 from app.journal import (
     HistoryItem,
     HistorySummary,
@@ -20,7 +20,13 @@ from app.journal import (
     parse_setsection_response,
 )
 from app.timeutils import lesson_open_datetime, week_start
-from app.ui import credit_offer_text, daily_digest_text
+from app.ui import (
+    credit_offer_text,
+    daily_digest_text,
+    plan_d1_reminder_text,
+    plan_day_kb,
+    plan_text,
+)
 
 
 SCHEDULE_HTML = """
@@ -265,6 +271,31 @@ class ParserTests(unittest.TestCase):
         self.assertIn("29", text)
         self.assertIn("отключить", text.lower())
         self.assertIn("останутся в силе", text)
+
+    def test_plan_weekdays(self) -> None:
+        monday = PlanEntry(1, 1, 0, 3, "Секция ОФП", "", "", 0, "", "")
+        tuesday = PlanEntry(2, 1, 1, 3, "Секция ОФП", "", "", 0, "", "")
+
+        many = plan_text([monday, tuesday], True)
+        self.assertIn("Пн", many)
+        self.assertIn("Вт", many)
+        self.assertNotIn("Понедельник", many)
+
+        single = plan_text([monday], True)
+        self.assertIn("Понедельник", single)
+
+        labels = [
+            button.text
+            for row in plan_day_kb().inline_keyboard
+            for button in row
+        ]
+        self.assertIn("Пн", labels)
+        self.assertNotIn("Понедельник", labels)
+
+        reminder = plan_d1_reminder_text(
+            date(2026, 12, 7), [(monday, "нет мест")]
+        )
+        self.assertIn("07.12.2026 · Понедельник", reminder)
 
 
 class DatabaseTests(unittest.TestCase):

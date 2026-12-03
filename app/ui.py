@@ -553,11 +553,13 @@ def plan_text(entries: list[PlanEntry], enabled: bool, lead_days: int = 15) -> s
     by_day: dict[int, list[PlanEntry]] = {}
     for entry in entries:
         by_day.setdefault(entry.weekday, []).append(entry)
+    short_days = len(by_day) > 1
     for weekday in range(7):
         day_entries = by_day.get(weekday)
         if not day_entries:
             continue
-        lines.append(f"<b>{WEEKDAYS_FULL[weekday]}</b>")
+        day_name = WEEKDAYS[weekday] if short_days else WEEKDAYS_FULL[weekday]
+        lines.append(f"<b>{day_name}</b>")
         for index, entry in enumerate(day_entries, start=1):
             start, end = PAIR_TIMES.get(entry.pair, ("", ""))
             lines.append(f"  {index}. {entry.pair} пара · {start}–{end}")
@@ -603,9 +605,9 @@ def plan_add_text() -> str:
 def plan_day_kb() -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
     for index in range(7):
-        builder.button(text=WEEKDAYS_FULL[index], callback_data=f"p:day:{index}")
+        builder.button(text=WEEKDAYS[index], callback_data=f"p:day:{index}")
     builder.button(text="◀ Назад", callback_data="p:back")
-    builder.adjust(2, 2, 2, 1, 1)
+    builder.adjust(4, 3, 1)
     return builder.as_markup()
 
 
@@ -721,7 +723,7 @@ def plan_d1_reminder_text(
 ) -> str:
     lines = [
         "<b>⚠️ Напоминание по плану записи</b>",
-        f"📅 Завтра, {target:%d.%m.%Y}",
+        f"📅 Завтра, {target:%d.%m.%Y} · {WEEKDAYS_FULL[target.weekday()]}",
         "",
         "Не получится выполнить:",
     ]

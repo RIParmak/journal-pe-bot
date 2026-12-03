@@ -1478,7 +1478,11 @@ class BookingManager:
         if not booked and not missing and not limit_hit:
             return
 
-        lines = ["<b>🗓 План записи</b>", f"📅 {target:%d.%m.%Y}", ""]
+        lines = [
+            "<b>🗓 План записи</b>",
+            f"📅 {target:%d.%m.%Y} · {ui.WEEKDAYS_FULL[target.weekday()]}",
+            "",
+        ]
         if not booked:
             lines[0] = "⚠️ <b>План записи: не удалось</b>"
 
