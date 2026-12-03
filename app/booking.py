@@ -4,20 +4,23 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from typing import Callable
 
 from aiogram import Bot
 from aiogram.exceptions import TelegramAPIError
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
+from apscheduler.triggers.interval import IntervalTrigger
 
 from . import ui
 from .config import Config
-from .db import Database, PlanEntry, Watch
+from .db import Database, PlanEntry, SpotRetry, Watch
 from .journal import (
+    PAIR_TIMES,
     STATUS_AVAILABLE,
     STATUS_BOOKED,
+    STATUS_UNKNOWN,
     AuthError,
     JournalClient,
     JournalError,
@@ -159,6 +162,18 @@ class BookingManager:
             coalesce=True,
             misfire_grace_time=3600,
         )
+
+        retry_hours = self.config.spot_retry_hours
+        if retry_hours > 0:
+            self.scheduler.add_job(
+                self._spot_retry_job,
+                IntervalTrigger(hours=retry_hours),
+                id="spot:retry",
+                replace_existing=True,
+                coalesce=True,
+                misfire_grace_time=3600,
+                next_run_time=now_msk(tz) + timedelta(seconds=10),
+            )
 
         now = now_msk(tz)
         opening = datetime.combine(
@@ -345,11 +360,13 @@ class BookingManager:
             except Exception:
                 logger.exception("Ошибка автозаписи %s", watch_id)
                 self.db.update_watch_status(watch_id, "failed")
+                created = self._add_watch_retry(watch, "внутренняя ошибка")
                 await self._notify(
                     watch.tg_id,
                     "⚠️ <b>Автозапись не удалась</b>\n\n"
                     + self._lesson_header(watch)
-                    + "\n\nВнутренняя ошибка бота. Проверьте расписание вручную.",
+                    + "\n\nВнутренняя ошибка бота. Проверьте расписание вручную."
+                    + self._retry_note(created),
                     ui.after_booking_kb(week_start(date.fromisoformat(watch.lesson_date))),
                 )
 
@@ -391,11 +408,13 @@ class BookingManager:
                 logger.warning("eventinfo %s: %s", watch.oid, exc)
                 if now_msk(tz) >= deadline:
                     self.db.update_watch_status(watch.id, "failed")
+                    created = self._add_watch_retry(watch, "ошибка связи с сайтом")
                     await self._notify(
                         watch.tg_id,
                         "⚠️ <b>Не удалось автозаписать</b>\n\n"
                         + self._lesson_header(watch)
-                        + "\n\nОшибка связи с сайтом. Попробуйте записаться вручную.",
+                        + "\n\nОшибка связи с сайтом. Попробуйте записаться вручную."
+                        + self._retry_note(created),
                         ui.after_booking_kb(week_start(lesson_date)),
                     )
                     return
@@ -496,11 +515,13 @@ class BookingManager:
                 if now_msk(tz) >= deadline:
                     self.db.update_watch_status(watch.id, "failed")
                     reason = result.message if result is not None else "нет ответа сайта"
+                    created = self._add_watch_retry(watch, reason)
                     await self._notify(
                         watch.tg_id,
                         "⚠️ <b>Не удалось автозаписать</b>\n\n"
                         + self._lesson_header(watch)
-                        + f"\n\nОтвет сайта: {ui.esc(reason)}",
+                        + f"\n\nОтвет сайта: {ui.esc(reason)}"
+                        + self._retry_note(created),
                         ui.after_booking_kb(week_start(lesson_date)),
                     )
                     return
@@ -515,37 +536,267 @@ class BookingManager:
                     return
                 if "нет мест" in low:
                     self.db.update_watch_status(watch.id, "full")
+                    created = self._add_watch_retry(watch, "нет мест")
                     await self._notify(
                         watch.tg_id,
                         "⛔ <b>Нет мест</b>\n\n"
                         + self._lesson_header(watch)
-                        + "\n\nНа эту секцию не осталось мест.",
+                        + "\n\nНа эту секцию не осталось мест."
+                        + self._retry_note(created),
                         ui.after_booking_kb(week_start(lesson_date)),
                     )
                     return
                 self.db.update_watch_status(watch.id, "failed")
+                created = self._add_watch_retry(watch, info.message)
                 await self._notify(
                     watch.tg_id,
                     "⚠️ <b>Автозапись невозможна</b>\n\n"
                     + self._lesson_header(watch)
-                    + f"\n\nСайт сообщает: {ui.esc(info.message)}",
+                    + f"\n\nСайт сообщает: {ui.esc(info.message)}"
+                    + self._retry_note(created),
                     ui.after_booking_kb(week_start(lesson_date)),
                 )
                 return
 
             if now_msk(tz) >= deadline:
                 self.db.update_watch_status(watch.id, "timeout")
+                created = self._add_watch_retry(
+                    watch, "кнопка записи не появилась"
+                )
                 await self._notify(
                     watch.tg_id,
                     "⌛ <b>Не удалось записаться автоматически</b>\n\n"
                     + self._lesson_header(watch)
                     + "\n\nКнопка записи не появилась за отведённое время. "
-                    "Проверьте расписание вручную.",
+                    "Проверьте расписание вручную."
+                    + self._retry_note(created),
                     ui.after_booking_kb(week_start(lesson_date)),
                 )
                 return
 
             await asyncio.sleep(POLL_INTERVAL_SECONDS)
+
+    # --- проверка освободившихся мест ---------------------------------
+
+    def _retry_lesson(self, retry: SpotRetry) -> Lesson:
+        return Lesson(
+            oid=retry.oid,
+            date=date.fromisoformat(retry.lesson_date),
+            pair=retry.pair,
+            start=retry.start_time,
+            end=retry.end_time,
+            title=retry.title,
+            status=STATUS_UNKNOWN,
+        )
+
+    async def _spot_retry_job(self) -> None:
+        hours = self.config.spot_retry_hours
+        if hours <= 0:
+            return
+        now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        due = self.db.list_due_spot_retries(now_iso)
+        if not due:
+            return
+        logger.info("Проверка освободившихся мест: %s", len(due))
+        for retry in due:
+            try:
+                await self._check_spot_retry(retry.id)
+            except Exception:
+                logger.exception("Ошибка проверки места %s", retry.id)
+                self.db.reschedule_spot_retry(
+                    retry.id, hours, "внутренняя ошибка"
+                )
+
+    async def _check_spot_retry(self, retry_id: int) -> None:
+        retry = self.db.get_spot_retry(retry_id)
+        if retry is None or retry.status != "pending":
+            return
+        tg_id = retry.tg_id
+        if self.db.get_user(tg_id) is None:
+            self.db.set_spot_retry_status(retry_id, "cancelled")
+            return
+
+        hours = self.config.spot_retry_hours
+        lesson_date = date.fromisoformat(retry.lesson_date)
+        tz = self.config.tzinfo
+        try:
+            start_dt = lesson_start_datetime(
+                lesson_date, retry.start_time, tz
+            )
+        except (TypeError, ValueError):
+            start_dt = None
+        if start_dt is not None and start_dt <= now_msk(tz):
+            self.db.set_spot_retry_status(retry_id, "expired")
+            await self._notify(
+                tg_id,
+                ui.spot_retry_expired_text(retry, "пара уже началась"),
+                ui.simple_back_kb(),
+            )
+            return
+        if not self._semester_allows(lesson_date):
+            self.db.set_spot_retry_status(retry_id, "expired")
+            return
+
+        if retry.source == "plan":
+            if not self.db.get_plan_enabled(tg_id):
+                self.db.set_spot_retry_status(retry_id, "cancelled")
+                return
+            entry = self.db.get_plan_entry(
+                tg_id, lesson_date.weekday(), retry.pair
+            )
+            if entry is None or entry.id != retry.source_id:
+                self.db.set_spot_retry_status(retry_id, "cancelled")
+                return
+        elif retry.source == "watch":
+            watch = self.db.get_watch(retry.source_id)
+            if watch is None or watch.tg_id != tg_id:
+                self.db.set_spot_retry_status(retry_id, "cancelled")
+                return
+            if watch.status == "booked":
+                self.db.set_spot_retry_status(retry_id, "booked")
+                return
+            if watch.status == "pending":
+                self.db.reschedule_spot_retry(
+                    retry_id, hours, "ожидает автозапись"
+                )
+                return
+            if watch.status in {"limit", "unknown", "expired", "cancelled"}:
+                self.db.set_spot_retry_status(retry_id, "cancelled")
+                return
+        else:
+            self.db.set_spot_retry_status(retry_id, "cancelled")
+            return
+
+        lock = self._locks.setdefault(tg_id, asyncio.Lock())
+        async with lock:
+            retry = self.db.get_spot_retry(retry_id)
+            if retry is None or retry.status != "pending":
+                return
+            client = self.client_factory(tg_id)
+            try:
+                booked_count = await asyncio.to_thread(
+                    client.count_booked_on_date, lesson_date
+                )
+            except AuthError:
+                self.db.set_spot_retry_status(
+                    retry_id, "failed", "не удалось войти"
+                )
+                await self._notify(
+                    tg_id,
+                    "🔐 <b>Наблюдение за местом остановлено</b>\n\n"
+                    "Не удалось войти в журнал. Отправьте /logout и войдите заново.",
+                    ui.simple_back_kb(),
+                )
+                return
+            except JournalError:
+                booked_count = 0
+
+            try:
+                if retry.source == "watch" and retry.oid:
+                    info = await asyncio.to_thread(
+                        client.eventinfo, retry.oid
+                    )
+                    lesson = self._retry_lesson(retry)
+                    status, info2, message = await self._act_on_lesson(
+                        client, lesson, info, booked_count
+                    )
+                else:
+                    lessons = await asyncio.to_thread(
+                        client.schedule, week_start(lesson_date)
+                    )
+                    pair_lessons = [
+                        lesson
+                        for lesson in lessons
+                        if lesson.date == lesson_date
+                        and lesson.pair == retry.pair
+                    ]
+                    if not pair_lessons:
+                        self.db.reschedule_spot_retry(
+                            retry_id, hours, "пары нет в расписании"
+                        )
+                        return
+                    entry = PlanEntry(
+                        id=retry.source_id,
+                        tg_id=tg_id,
+                        weekday=lesson_date.weekday(),
+                        pair=retry.pair,
+                        title=retry.title,
+                        teacher=retry.teacher,
+                        place=retry.place,
+                        priority=0,
+                        created_at="",
+                        updated_at="",
+                    )
+                    status, info2, message = await self._try_book_section(
+                        client, pair_lessons, entry, booked_count
+                    )
+            except AuthError:
+                self.db.set_spot_retry_status(
+                    retry_id, "failed", "не удалось войти"
+                )
+                await self._notify(
+                    tg_id,
+                    "🔐 <b>Наблюдение за местом остановлено</b>\n\n"
+                    "Не удалось войти в журнал. Отправьте /logout и войдите заново.",
+                    ui.simple_back_kb(),
+                )
+                return
+            except JournalError as exc:
+                self.db.reschedule_spot_retry(retry_id, hours, str(exc))
+                return
+
+            if status in {"booked", "dry_run"}:
+                self.db.set_spot_retry_status(retry_id, status)
+                if retry.source == "watch":
+                    self.db.update_watch_status(retry.source_id, status)
+                await self._notify(
+                    tg_id,
+                    ui.spot_retry_success_text(
+                        retry, info2, status == "dry_run"
+                    ),
+                    ui.simple_back_kb(),
+                )
+            elif status == "already":
+                self.db.set_spot_retry_status(retry_id, "booked")
+                if retry.source == "watch":
+                    self.db.update_watch_status(retry.source_id, "booked")
+                await self._notify(
+                    tg_id,
+                    ui.spot_retry_already_text(retry),
+                    ui.simple_back_kb(),
+                )
+            elif status == "limit":
+                self.db.set_spot_retry_status(retry_id, "limit")
+                if retry.source == "watch":
+                    self.db.update_watch_status(retry.source_id, "limit")
+                await self._notify(
+                    tg_id,
+                    ui.spot_retry_limit_text(retry),
+                    ui.simple_back_kb(),
+                )
+            elif status == "unknown":
+                self.db.set_spot_retry_status(retry_id, "unknown")
+                if retry.source == "watch":
+                    self.db.update_watch_status(retry.source_id, "unknown")
+                await self._notify(
+                    tg_id,
+                    ui.spot_retry_unknown_text(retry),
+                    ui.simple_back_kb(),
+                )
+            elif status == "full":
+                self.db.reschedule_spot_retry(retry_id, hours, "нет мест")
+            elif status == "not_open":
+                self.db.reschedule_spot_retry(
+                    retry_id, hours, "запись не открыта"
+                )
+            elif status == "missing":
+                self.db.reschedule_spot_retry(
+                    retry_id, hours, message or "секция не найдена"
+                )
+            else:
+                self.db.reschedule_spot_retry(
+                    retry_id, hours, message or "ошибка сайта"
+                )
 
     # --- выполнение плана ----------------------------------------------
 
@@ -703,6 +954,8 @@ class BookingManager:
                 return
 
             lessons = None
+            tomorrow_booked: list[LessonInfo] | None = None
+            has_lessons = False
             try:
                 lessons = await asyncio.to_thread(
                     client.schedule, week_start(tomorrow)
@@ -712,12 +965,54 @@ class BookingManager:
             except JournalError:
                 lessons = None
 
+            if lessons is not None:
+                day_lessons = [
+                    lesson for lesson in lessons if lesson.date == tomorrow
+                ]
+                has_lessons = bool(day_lessons)
+                booked_lessons = [
+                    lesson
+                    for lesson in day_lessons
+                    if lesson.status == STATUS_BOOKED
+                ]
+                tomorrow_booked = []
+                history_by_key = {
+                    (item.date, item.start): item for item in history
+                }
+                for lesson in booked_lessons:
+                    try:
+                        info = await asyncio.to_thread(
+                            client.eventinfo, lesson.oid
+                        )
+                    except AuthError:
+                        info = None
+                    except JournalError:
+                        info = None
+                    if info is None:
+                        item = history_by_key.get(
+                            (lesson.date, lesson.start)
+                        )
+                        info = LessonInfo(
+                            oid=lesson.oid,
+                            title=lesson.title,
+                            date=lesson.date,
+                            start=lesson.start,
+                            end=lesson.end,
+                            teacher=item.teacher if item else "",
+                            place=item.place if item else "",
+                            can_book=False,
+                            can_cancel=True,
+                            message="",
+                        )
+                    tomorrow_booked.append(info)
+
             text = ui.daily_digest_text(
                 today,
                 tomorrow,
                 summary,
                 history,
-                lessons,
+                tomorrow_booked,
+                has_lessons,
                 self.config.semester_end,
             )
             await self._notify(tg_id, text, ui.simple_back_kb())
@@ -856,6 +1151,17 @@ class BookingManager:
             )
             return
 
+        retry_count = self._schedule_plan_retries(
+            tg_id,
+            target,
+            entries,
+            booked,
+            already,
+            failed,
+            limit_hit,
+            last_error,
+            no_lessons,
+        )
         await self._notify_plan_result(
             tg_id,
             target,
@@ -866,6 +1172,7 @@ class BookingManager:
             limit_hit,
             last_error,
             no_lessons,
+            retry_count,
         )
         self.db.mark_notice(tg_id, target.isoformat(), "plan_daily")
 
@@ -1022,6 +1329,115 @@ class BookingManager:
             return "error", None, errors[-1]
         return "missing", None, "выбранная секция не найдена"
 
+    def _retry_note(self, created: bool) -> str:
+        if not created:
+            return ""
+        return (
+            "\n\n⏳ Буду проверять, не освободилось ли место, "
+            f"раз в {self.config.spot_retry_hours} ч."
+        )
+
+    def _add_spot_retry(
+        self,
+        tg_id: int,
+        source: str,
+        source_id: int,
+        oid: str,
+        lesson_date: str,
+        start_time: str,
+        end_time: str,
+        pair: int,
+        title: str,
+        teacher: str,
+        place: str,
+        last_error: str = "",
+    ) -> bool:
+        if self.config.spot_retry_hours <= 0:
+            return False
+        existing = self.db.get_spot_retry_by_source(
+            tg_id, source, source_id, lesson_date, pair
+        )
+        if existing is not None:
+            return False
+        self.db.add_spot_retry(
+            tg_id=tg_id,
+            source=source,
+            source_id=source_id,
+            oid=oid,
+            lesson_date=lesson_date,
+            start_time=start_time,
+            end_time=end_time,
+            pair=pair,
+            title=title,
+            teacher=teacher,
+            place=place,
+            hours=self.config.spot_retry_hours,
+            last_error=last_error,
+        )
+        return True
+
+    def _add_watch_retry(self, watch: Watch, reason: str) -> bool:
+        return self._add_spot_retry(
+            tg_id=watch.tg_id,
+            source="watch",
+            source_id=watch.id,
+            oid=watch.oid,
+            lesson_date=watch.lesson_date,
+            start_time=watch.start_time,
+            end_time=watch.end_time,
+            pair=watch.pair,
+            title=watch.title,
+            teacher=watch.teacher,
+            place=watch.place,
+            last_error=reason,
+        )
+
+    def _schedule_plan_retries(
+        self,
+        tg_id: int,
+        target: date,
+        entries: list[PlanEntry],
+        booked: list[tuple[PlanEntry, LessonInfo]],
+        already: set[int],
+        failed: dict[int, str],
+        limit_hit: bool,
+        last_error: str,
+        no_lessons: bool,
+    ) -> int:
+        if self.config.spot_retry_hours <= 0 or no_lessons or limit_hit:
+            return 0
+        booked_ids = {entry.id for entry, _info in booked}
+        if len(booked) + len(already) >= 2:
+            return 0
+
+        created = 0
+        for entry in entries:
+            if entry.id in booked_ids or entry.id in already:
+                continue
+            reason = failed.get(entry.id)
+            if reason is None:
+                reason = last_error or "запись не открылась"
+            low = reason.lower()
+            if "нет занятий" in low or "не найдена" in low or "лимит" in low:
+                continue
+            start, end = PAIR_TIMES.get(entry.pair, ("", ""))
+            if self._add_spot_retry(
+                tg_id=tg_id,
+                source="plan",
+                source_id=entry.id,
+                oid="",
+                lesson_date=target.isoformat(),
+                start_time=start,
+                end_time=end,
+                pair=entry.pair,
+                title=entry.title,
+                teacher=entry.teacher,
+                place=entry.place,
+                last_error=reason,
+            ):
+                created += 1
+        return created
+
     async def _notify_plan_result(
         self,
         tg_id: int,
@@ -1033,6 +1449,7 @@ class BookingManager:
         limit_hit: bool,
         last_error: str,
         no_lessons: bool,
+        retry_count: int = 0,
     ) -> None:
         booked_ids = {entry.id for entry, _info in booked}
         missing = [
@@ -1100,6 +1517,13 @@ class BookingManager:
         if limit_hit and booked:
             lines.append("")
             lines.append("⚠️ Достигнут лимит 2 секции в день.")
+
+        if retry_count:
+            lines.append("")
+            lines.append(
+                "⏳ Буду проверять, не освободилось ли место, "
+                f"раз в {self.config.spot_retry_hours} ч."
+            )
 
         await self._notify(tg_id, "\n".join(lines), ui.simple_back_kb())
 

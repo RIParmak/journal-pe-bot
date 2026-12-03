@@ -9,7 +9,7 @@ from zoneinfo import ZoneInfo
 from aiogram.types import InlineKeyboardMarkup, ReplyKeyboardMarkup
 from aiogram.utils.keyboard import InlineKeyboardBuilder, ReplyKeyboardBuilder
 
-from .db import PlanEntry, Watch
+from .db import PlanEntry, SpotRetry, Watch
 from .journal import (
     PAIR_TIMES,
     HistoryItem,
@@ -120,13 +120,15 @@ def help_text() -> str:
         "Бот каждый день в 00:00 МСК проверяет занятия, запись на которые "
         "открывается, и записывает до 2 секций в день по плану. Порядок "
         "слотов — приоритет. Бот записывает именно выбранную секцию; если "
-        "она недоступна, присылает уведомление. Если пары из плана нет, бот "
+        "она недоступна, присылает уведомление и раз в 2 часа проверяет, "
+        "не освободилось ли место. Если пары из плана нет, бот "
         "предупредит при открытии записи и ещё раз за день до пары. После "
         "конца семестра план перестаёт записывать.\n\n"
         "<b>Ежедневная сводка</b>\n"
-        "Каждый день вечером бот присылает: есть ли пары завтра, сколько "
-        "занятий посещено, пропущено и осталось, на сколько пар вы записаны "
-        "и результаты за последние 7 дней.\n\n"
+        "Каждый день вечером бот присылает только те пары на завтра, на "
+        "которые вы записаны, с преподавателем и местом, а также сколько "
+        "занятий посещено, пропущено и осталось и результаты за последние "
+        "7 дней.\n\n"
         "<b>Разовая автозапись</b>\n"
         "Если запись ещё не открыта, в карточке секции появится кнопка "
         "«Автозапись при открытии». Бот попробует записать вас в 00:00 МСК "
@@ -457,12 +459,14 @@ def my_kb(entries: list[tuple[HistoryItem, str | None, int]]) -> InlineKeyboardM
 
 def watchlist_text(
     watches: list[Watch],
+    retries: list[SpotRetry],
     tz: ZoneInfo,
     lead_days: int,
     open_time,
+    retry_hours: int = 2,
 ) -> str:
     lines = ["<b>⏰ Автозаписи</b>", ""]
-    if not watches:
+    if not watches and not retries:
         lines.append("Активных автозаписей нет.")
         return "\n".join(lines)
     for watch in watches:
@@ -480,15 +484,44 @@ def watchlist_text(
         if details:
             lines.append("  " + " · ".join(details))
         lines.append(f"  Открытие: {open_dt:%d.%m.%Y %H:%M} МСК")
+
+    if retries:
+        if watches:
+            lines.append("")
+        lines.append("<b>⏳ Слежу за местами</b>")
+        lines.append(
+            f"Проверка раз в {retry_hours} ч, пока не появится место."
+        )
+        for retry in retries:
+            lesson_date = date.fromisoformat(retry.lesson_date)
+            lines.append(
+                f"• <b>{lesson_date:%d.%m.%Y} · "
+                f"{retry.start_time}–{retry.end_time}</b> — {esc(retry.title)}"
+            )
+            details = []
+            if retry.teacher:
+                details.append(esc(short_name(retry.teacher)))
+            if retry.place:
+                details.append(esc(retry.place))
+            if details:
+                lines.append("  " + " · ".join(details))
+            lines.append(f"  Попыток: {retry.attempts}")
     return "\n".join(lines)
 
 
-def watchlist_kb(watches: list[Watch]) -> InlineKeyboardMarkup:
+def watchlist_kb(
+    watches: list[Watch], retries: list[SpotRetry]
+) -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
     for watch in watches:
         builder.button(
             text=f"🔕 {date.fromisoformat(watch.lesson_date):%d.%m} {watch.start_time}",
             callback_data=f"X:{watch.oid}:{watch.lesson_date}:{watch.pair}",
+        )
+    for retry in retries:
+        builder.button(
+            text=f"🔕 {date.fromisoformat(retry.lesson_date):%d.%m} {retry.start_time}",
+            callback_data=f"R:{retry.id}",
         )
     builder.adjust(2)
     builder.button(text="🏠 Текущая неделя", callback_data="h")
@@ -716,6 +749,77 @@ def semester_end_text(end: date) -> str:
     )
 
 
+def _spot_retry_body(
+    retry: SpotRetry, info: LessonInfo | None = None
+) -> list[str]:
+    lesson_date = date.fromisoformat(retry.lesson_date)
+    title = info.title if info is not None and info.title else retry.title
+    start = info.start if info is not None and info.start else retry.start_time
+    end = info.end if info is not None and info.end else retry.end_time
+    teacher = info.teacher if info is not None and info.teacher else retry.teacher
+    place = info.place if info is not None and info.place else retry.place
+    lines = [
+        f"🏋️ <b>{esc(title)}</b>",
+        f"📅 {lesson_date:%d.%m.%Y} · {start}–{end}",
+    ]
+    if teacher:
+        lines.append(f"👤 {esc(short_name(teacher))}")
+    if place:
+        lines.append(f"📍 {esc(place)}")
+    return lines
+
+
+def spot_retry_success_text(
+    retry: SpotRetry, info: LessonInfo | None, dry_run: bool = False
+) -> str:
+    lines = [
+        "🧪 <b>Тестовый режим: место появилось</b>"
+        if dry_run
+        else "✅ <b>Место освободилось — вы записаны!</b>",
+        "",
+    ]
+    lines += _spot_retry_body(retry, info)
+    if not dry_run:
+        lines += ["", "Бот проверял места автоматически и записал вас."]
+    return "\n".join(lines)
+
+
+def spot_retry_already_text(retry: SpotRetry) -> str:
+    return "\n".join(
+        ["ℹ️ <b>Вы уже записаны</b>", ""] + _spot_retry_body(retry)
+    )
+
+
+def spot_retry_limit_text(retry: SpotRetry) -> str:
+    lines = ["⚠️ <b>Место появилось, но записаться нельзя</b>", ""]
+    lines += _spot_retry_body(retry)
+    lines += [
+        "",
+        "На этот день уже 2 записи — сайт не разрешает третью. "
+        "Бот не стал отменять существующие записи.",
+    ]
+    return "\n".join(lines)
+
+
+def spot_retry_unknown_text(retry: SpotRetry) -> str:
+    lines = ["⚠️ <b>Запись отправлена, но не подтверждена</b>", ""]
+    lines += _spot_retry_body(retry)
+    lines += [
+        "",
+        "Сайт ответил «Успешно добавлено», но проверка не показала запись. "
+        "Откройте «Мои записи» и проверьте вручную.",
+    ]
+    return "\n".join(lines)
+
+
+def spot_retry_expired_text(retry: SpotRetry, reason: str) -> str:
+    lines = ["⌛ <b>Наблюдение за местом остановлено</b>", ""]
+    lines += _spot_retry_body(retry)
+    if reason:
+        lines += ["", f"Причина: {esc(reason)}"]
+    return "\n".join(lines)
+
+
 def _mark_icon(mark: str) -> str:
     value = (mark or "").strip().upper()
     if value == "V":
@@ -730,46 +834,38 @@ def daily_digest_text(
     tomorrow: date,
     summary: HistorySummary,
     history: list[HistoryItem],
-    lessons: list[Lesson] | None,
+    tomorrow_booked: list[LessonInfo] | None,
+    has_lessons: bool = False,
     semester_end: date | None = None,
 ) -> str:
     lines = ["<b>📊 Физкультура: сводка</b>", f"📅 {today:%d.%m.%Y}", ""]
 
     lines.append(f"<b>Завтра, {tomorrow:%d.%m.%Y}</b>")
-    if lessons is None:
+    if tomorrow_booked is None:
         lines.append("Расписание на завтра пока недоступно.")
-    else:
-        by_pair: dict[int, list[Lesson]] = {}
-        for lesson in lessons:
-            if lesson.date == tomorrow:
-                by_pair.setdefault(lesson.pair, []).append(lesson)
-        if by_pair:
-            for pair in sorted(by_pair):
-                pair_lessons = by_pair[pair]
-                start, end = PAIR_TIMES.get(pair, ("", ""))
-                booked = [
-                    lesson
-                    for lesson in pair_lessons
-                    if lesson.status == "booked"
-                ]
-                available = [
-                    lesson
-                    for lesson in pair_lessons
-                    if lesson.status == "available"
-                ]
-                title = (booked or pair_lessons)[0].title
-                line = f"• {pair} пара · {start}–{end} — {esc(title)}"
-                if booked:
-                    line += " · ✅ вы записаны"
-                elif available:
-                    line += f" · 🟢 есть места ({len(available)})"
-                else:
-                    line += " · ⛔ записи нет"
-                lines.append(line)
-        elif semester_end is not None and tomorrow > semester_end:
+    elif not tomorrow_booked:
+        if not has_lessons and semester_end is not None and tomorrow > semester_end:
             lines.append("🏁 Семестр завершён — пар больше нет.")
-        else:
+        elif not has_lessons:
             lines.append("Пар физры нет.")
+        else:
+            lines.append("На завтра вы не записаны.")
+    else:
+        for info in sorted(
+            tomorrow_booked, key=lambda item: (item.start, item.title)
+        ):
+            pair = pair_for_time(info.start)
+            start = info.start or PAIR_TIMES.get(pair, ("", ""))[0]
+            end = info.end or PAIR_TIMES.get(pair, ("", ""))[1]
+            prefix = f"{pair} пара · " if pair else ""
+            lines.append(f"• {prefix}{start}–{end} — {esc(info.title)}")
+            details: list[str] = []
+            if info.teacher:
+                details.append(f"👤 {esc(short_name(info.teacher))}")
+            if info.place:
+                details.append(f"📍 {esc(info.place)}")
+            if details:
+                lines.append("  " + " · ".join(details))
 
     upcoming = sorted(
         [
@@ -804,6 +900,13 @@ def daily_digest_text(
             lines.append(
                 f"• {item.date:%d.%m} {item.start} — {esc(item.title)}"
             )
+            details: list[str] = []
+            if item.teacher:
+                details.append(f"👤 {esc(short_name(item.teacher))}")
+            if item.place:
+                details.append(f"📍 {esc(item.place)}")
+            if details:
+                lines.append("  " + " · ".join(details))
         if len(upcoming) > 6:
             lines.append(f"… и ещё {len(upcoming) - 6}")
 

@@ -5,7 +5,7 @@ from __future__ import annotations
 import sqlite3
 import threading
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 
@@ -34,6 +34,28 @@ class Watch:
 
 
 @dataclass(frozen=True)
+class SpotRetry:
+    id: int
+    tg_id: int
+    source: str
+    source_id: int
+    oid: str
+    lesson_date: str
+    start_time: str
+    end_time: str
+    pair: int
+    title: str
+    teacher: str
+    place: str
+    status: str
+    attempts: int
+    next_check_at: str
+    last_error: str
+    created_at: str
+    updated_at: str
+
+
+@dataclass(frozen=True)
 class PlanEntry:
     id: int
     tg_id: int
@@ -49,6 +71,35 @@ class PlanEntry:
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _utc_after(hours: int) -> str:
+    return (datetime.now(timezone.utc) + timedelta(hours=hours)).isoformat(
+        timespec="seconds"
+    )
+
+
+def _spot_retry(row: sqlite3.Row) -> SpotRetry:
+    return SpotRetry(
+        id=row["id"],
+        tg_id=row["tg_id"],
+        source=row["source"],
+        source_id=row["source_id"],
+        oid=row["oid"] or "",
+        lesson_date=row["lesson_date"],
+        start_time=row["start_time"],
+        end_time=row["end_time"],
+        pair=row["pair"],
+        title=row["title"] or "",
+        teacher=row["teacher"] or "",
+        place=row["place"] or "",
+        status=row["status"],
+        attempts=row["attempts"],
+        next_check_at=row["next_check_at"],
+        last_error=row["last_error"] or "",
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
+    )
 
 
 def _plan_entry(row: sqlite3.Row) -> PlanEntry:
@@ -163,6 +214,34 @@ class Database:
                     PRIMARY KEY (tg_id, notice_date, kind),
                     FOREIGN KEY (tg_id) REFERENCES users (tg_id) ON DELETE CASCADE
                 );
+
+                CREATE TABLE IF NOT EXISTS spot_retries (
+                    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                    tg_id         INTEGER NOT NULL,
+                    source        TEXT NOT NULL,
+                    source_id     INTEGER NOT NULL DEFAULT 0,
+                    oid           TEXT NOT NULL DEFAULT '',
+                    lesson_date   TEXT NOT NULL,
+                    start_time    TEXT NOT NULL,
+                    end_time      TEXT NOT NULL,
+                    pair          INTEGER NOT NULL,
+                    title         TEXT NOT NULL DEFAULT '',
+                    teacher       TEXT NOT NULL DEFAULT '',
+                    place         TEXT NOT NULL DEFAULT '',
+                    status        TEXT NOT NULL DEFAULT 'pending',
+                    attempts      INTEGER NOT NULL DEFAULT 0,
+                    next_check_at TEXT NOT NULL,
+                    last_error    TEXT NOT NULL DEFAULT '',
+                    created_at    TEXT NOT NULL,
+                    updated_at    TEXT NOT NULL,
+                    UNIQUE (tg_id, source, source_id, lesson_date, pair),
+                    FOREIGN KEY (tg_id) REFERENCES users (tg_id) ON DELETE CASCADE
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_spot_retries_due
+                    ON spot_retries (status, next_check_at);
+                CREATE INDEX IF NOT EXISTS idx_spot_retries_tg
+                    ON spot_retries (tg_id, status);
                 """
             )
             columns = {
@@ -199,6 +278,7 @@ class Database:
                 self._conn.execute("DELETE FROM plans WHERE tg_id = ?", (tg_id,))
                 self._conn.execute("DELETE FROM plan_settings WHERE tg_id = ?", (tg_id,))
                 self._conn.execute("DELETE FROM notices WHERE tg_id = ?", (tg_id,))
+                self._conn.execute("DELETE FROM spot_retries WHERE tg_id = ?", (tg_id,))
             self._conn.execute(
                 """
                 INSERT INTO users (tg_id, login, password_enc, created_at, updated_at)
@@ -218,6 +298,7 @@ class Database:
             self._conn.execute("DELETE FROM plans WHERE tg_id = ?", (tg_id,))
             self._conn.execute("DELETE FROM plan_settings WHERE tg_id = ?", (tg_id,))
             self._conn.execute("DELETE FROM notices WHERE tg_id = ?", (tg_id,))
+            self._conn.execute("DELETE FROM spot_retries WHERE tg_id = ?", (tg_id,))
             self._conn.execute("DELETE FROM users WHERE tg_id = ?", (tg_id,))
             self._conn.commit()
 
@@ -321,11 +402,19 @@ class Database:
     def delete_watch(self, watch_id: int) -> None:
         with self._lock:
             self._conn.execute("DELETE FROM watches WHERE id = ?", (watch_id,))
+            self._conn.execute(
+                "DELETE FROM spot_retries WHERE source = 'watch' AND source_id = ?",
+                (watch_id,),
+            )
             self._conn.commit()
 
     def delete_watches(self, tg_id: int) -> None:
         with self._lock:
             self._conn.execute("DELETE FROM watches WHERE tg_id = ?", (tg_id,))
+            self._conn.execute(
+                "DELETE FROM spot_retries WHERE tg_id = ? AND source = 'watch'",
+                (tg_id,),
+            )
             self._conn.commit()
 
     # --- plan ----------------------------------------------------------
@@ -408,11 +497,22 @@ class Database:
             self._conn.execute(
                 "DELETE FROM plans WHERE id = ? AND tg_id = ?", (entry_id, tg_id)
             )
+            self._conn.execute(
+                """
+                DELETE FROM spot_retries
+                WHERE tg_id = ? AND source = 'plan' AND source_id = ?
+                """,
+                (tg_id, entry_id),
+            )
             self._conn.commit()
 
     def delete_plan_entries(self, tg_id: int) -> None:
         with self._lock:
             self._conn.execute("DELETE FROM plans WHERE tg_id = ?", (tg_id,))
+            self._conn.execute(
+                "DELETE FROM spot_retries WHERE tg_id = ? AND source = 'plan'",
+                (tg_id,),
+            )
             self._conn.commit()
 
     def get_plan_enabled(self, tg_id: int) -> bool:
@@ -434,6 +534,11 @@ class Database:
                 """,
                 (tg_id, 1 if enabled else 0, _utc_now()),
             )
+            if not enabled:
+                self._conn.execute(
+                    "DELETE FROM spot_retries WHERE tg_id = ? AND source = 'plan'",
+                    (tg_id,),
+                )
             self._conn.commit()
 
     def list_plan_tg_ids(self) -> list[int]:
@@ -470,6 +575,172 @@ class Database:
                     sent_at = excluded.sent_at
                 """,
                 (tg_id, notice_date, kind, _utc_now()),
+            )
+            self._conn.commit()
+
+    # --- наблюдение за освободившимися местами -------------------------
+
+    def add_spot_retry(
+        self,
+        tg_id: int,
+        source: str,
+        source_id: int,
+        oid: str,
+        lesson_date: str,
+        start_time: str,
+        end_time: str,
+        pair: int,
+        title: str,
+        teacher: str,
+        place: str,
+        hours: int,
+        last_error: str = "",
+    ) -> SpotRetry:
+        now = _utc_now()
+        next_at = _utc_after(max(1, hours))
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO spot_retries (
+                    tg_id, source, source_id, oid, lesson_date, start_time,
+                    end_time, pair, title, teacher, place, status, attempts,
+                    next_check_at, last_error, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?, ?, ?)
+                ON CONFLICT (tg_id, source, source_id, lesson_date, pair)
+                DO NOTHING
+                """,
+                (
+                    tg_id, source, source_id, str(oid or ""), lesson_date,
+                    start_time, end_time, int(pair), title, teacher or "",
+                    place or "", next_at, last_error, now, now,
+                ),
+            )
+            self._conn.commit()
+            row = self._conn.execute(
+                """
+                SELECT * FROM spot_retries
+                WHERE tg_id = ? AND source = ? AND source_id = ?
+                  AND lesson_date = ? AND pair = ?
+                """,
+                (tg_id, source, source_id, lesson_date, int(pair)),
+            ).fetchone()
+        assert row is not None
+        return _spot_retry(row)
+
+    def get_spot_retry(self, retry_id: int) -> SpotRetry | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM spot_retries WHERE id = ?", (retry_id,)
+            ).fetchone()
+        return _spot_retry(row) if row else None
+
+    def get_spot_retry_by_source(
+        self,
+        tg_id: int,
+        source: str,
+        source_id: int,
+        lesson_date: str,
+        pair: int,
+    ) -> SpotRetry | None:
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT * FROM spot_retries
+                WHERE tg_id = ? AND source = ? AND source_id = ?
+                  AND lesson_date = ? AND pair = ?
+                """,
+                (tg_id, source, source_id, lesson_date, int(pair)),
+            ).fetchone()
+        return _spot_retry(row) if row else None
+
+    def list_spot_retries(
+        self, tg_id: int, status: str | None = None
+    ) -> list[SpotRetry]:
+        query = "SELECT * FROM spot_retries WHERE tg_id = ?"
+        params: list[object] = [tg_id]
+        if status is not None:
+            query += " AND status = ?"
+            params.append(status)
+        query += " ORDER BY lesson_date, start_time, id"
+        with self._lock:
+            rows = self._conn.execute(query, params).fetchall()
+        return [_spot_retry(row) for row in rows]
+
+    def list_due_spot_retries(self, now_iso: str) -> list[SpotRetry]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM spot_retries
+                WHERE status = 'pending' AND next_check_at <= ?
+                ORDER BY next_check_at, id
+                """,
+                (now_iso,),
+            ).fetchall()
+        return [_spot_retry(row) for row in rows]
+
+    def set_spot_retry_status(
+        self, retry_id: int, status: str, last_error: str = ""
+    ) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                UPDATE spot_retries
+                SET status = ?, last_error = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (status, last_error or "", _utc_now(), retry_id),
+            )
+            self._conn.commit()
+
+    def reschedule_spot_retry(
+        self, retry_id: int, hours: int, last_error: str = ""
+    ) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                UPDATE spot_retries
+                SET attempts = attempts + 1, next_check_at = ?,
+                    last_error = ?, updated_at = ?
+                WHERE id = ? AND status = 'pending'
+                """,
+                (_utc_after(max(1, hours)), last_error or "", _utc_now(), retry_id),
+            )
+            self._conn.commit()
+
+    def delete_spot_retry(self, tg_id: int, retry_id: int) -> None:
+        with self._lock:
+            self._conn.execute(
+                "DELETE FROM spot_retries WHERE id = ? AND tg_id = ?",
+                (retry_id, tg_id),
+            )
+            self._conn.commit()
+
+    def delete_spot_retries(self, tg_id: int) -> None:
+        with self._lock:
+            self._conn.execute(
+                "DELETE FROM spot_retries WHERE tg_id = ?", (tg_id,)
+            )
+            self._conn.commit()
+
+    def delete_spot_retries_for_source(
+        self, tg_id: int, source: str, source_id: int
+    ) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                DELETE FROM spot_retries
+                WHERE tg_id = ? AND source = ? AND source_id = ?
+                """,
+                (tg_id, source, source_id),
+            )
+            self._conn.commit()
+
+    def delete_spot_retries_by_source(self, tg_id: int, source: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                "DELETE FROM spot_retries WHERE tg_id = ? AND source = ?",
+                (tg_id, source),
             )
             self._conn.commit()
 

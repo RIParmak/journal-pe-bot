@@ -8,6 +8,8 @@ from zoneinfo import ZoneInfo
 
 from app.db import Database
 from app.journal import (
+    HistoryItem,
+    HistorySummary,
     Lesson,
     LessonInfo,
     pair_for_time,
@@ -18,6 +20,7 @@ from app.journal import (
     parse_setsection_response,
 )
 from app.timeutils import lesson_open_datetime, week_start
+from app.ui import daily_digest_text
 
 
 SCHEDULE_HTML = """
@@ -204,6 +207,59 @@ class ParserTests(unittest.TestCase):
         open_dt = lesson_open_datetime(date(2026, 12, 15), 15, time(0, 0), tz)
         self.assertEqual(open_dt, datetime(2026, 11, 30, 0, 0, tzinfo=tz))
 
+    def test_daily_digest_only_booked(self) -> None:
+        summary = HistorySummary("Семестр 3", 32, 13, 17, 19)
+        tomorrow = date(2026, 12, 4)
+        history = [
+            HistoryItem(
+                tomorrow,
+                "10:50",
+                "12:20",
+                "Секция ОФП",
+                "Иванов Иван Иванович",
+                "Зал 1",
+                "",
+            )
+        ]
+        booked = [
+            LessonInfo(
+                "777",
+                "Секция ОФП",
+                tomorrow,
+                "10:50",
+                "12:20",
+                "Иванов Иван Иванович",
+                "Зал 1",
+                can_book=False,
+                can_cancel=True,
+                message="",
+            )
+        ]
+        text = daily_digest_text(
+            date(2026, 12, 3),
+            tomorrow,
+            summary,
+            history,
+            booked,
+            has_lessons=True,
+            semester_end=date(2026, 12, 26),
+        )
+        self.assertIn("Секция ОФП", text)
+        self.assertIn("Иванов И.И.", text)
+        self.assertIn("Зал 1", text)
+        self.assertNotIn("есть места", text)
+
+        empty = daily_digest_text(
+            date(2026, 12, 3),
+            tomorrow,
+            summary,
+            history,
+            [],
+            has_lessons=True,
+            semester_end=date(2026, 12, 26),
+        )
+        self.assertIn("На завтра вы не записаны", empty)
+
 
 class DatabaseTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -283,6 +339,63 @@ class DatabaseTests(unittest.TestCase):
 
         self.db.delete_plan_entries(1)
         self.assertEqual(self.db.list_plan_entries(1), [])
+
+    def test_spot_retry(self) -> None:
+        self.db.upsert_user(1, "s1", "enc")
+        entry = self.db.add_plan_entry(
+            1, 2, 3, "Секция ОФП", "Иванов Иван Иванович", "Зал 1"
+        )
+        retry = self.db.add_spot_retry(
+            1,
+            "plan",
+            entry.id,
+            "",
+            "2026-12-16",
+            "10:50",
+            "12:20",
+            3,
+            "Секция ОФП",
+            "Иванов Иван Иванович",
+            "Зал 1",
+            2,
+            "нет мест",
+        )
+        self.assertEqual(retry.status, "pending")
+        self.assertEqual(retry.attempts, 0)
+        self.assertEqual(len(self.db.list_spot_retries(1, "pending")), 1)
+        self.assertIsNotNone(
+            self.db.get_spot_retry_by_source(
+                1, "plan", entry.id, "2026-12-16", 3
+            )
+        )
+        due = self.db.list_due_spot_retries("2999-01-01T00:00:00+00:00")
+        self.assertEqual([item.id for item in due], [retry.id])
+
+        self.db.reschedule_spot_retry(retry.id, 2, "нет мест")
+        self.assertEqual(self.db.get_spot_retry(retry.id).attempts, 1)
+        self.db.set_spot_retry_status(retry.id, "booked")
+        self.assertEqual(self.db.get_spot_retry(retry.id).status, "booked")
+
+        self.db.delete_plan_entry(1, entry.id)
+        self.assertIsNone(self.db.get_spot_retry(retry.id))
+
+        second = self.db.add_plan_entry(1, 2, 4)
+        self.db.add_spot_retry(
+            1,
+            "plan",
+            second.id,
+            "",
+            "2026-12-16",
+            "13:00",
+            "14:30",
+            4,
+            "Секция ОФП",
+            "",
+            "",
+            2,
+        )
+        self.db.set_plan_enabled(1, False)
+        self.assertEqual(self.db.list_spot_retries(1, "pending"), [])
 
 
 if __name__ == "__main__":

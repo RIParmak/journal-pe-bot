@@ -163,6 +163,7 @@ class BotApp:
         router.callback_query.register(self.cb_watch_add, F.data.startswith("a:"))
         router.callback_query.register(self.cb_watch_remove, F.data.startswith("x:"))
         router.callback_query.register(self.cb_watch_remove_list, F.data.startswith("X:"))
+        router.callback_query.register(self.cb_spot_retry_remove, F.data.startswith("R:"))
         router.callback_query.register(self.cb_my, F.data == "m")
         router.callback_query.register(self.cb_watchlist, F.data == "v")
         router.callback_query.register(self.cb_plan, F.data == "p:back")
@@ -874,6 +875,17 @@ class BotApp:
             self.db.delete_watch(watch.id)
         await self._edit_watchlist(callback)
 
+    async def cb_spot_retry_remove(self, callback: CallbackQuery) -> None:
+        await callback.answer()
+        if await self._require_user_cb(callback) is None:
+            return
+        try:
+            retry_id = int(callback.data.split(":", 1)[1])
+        except (ValueError, IndexError):
+            return
+        self.db.delete_spot_retry(callback.from_user.id, retry_id)
+        await self._edit_watchlist(callback)
+
     # --- мои записи и автозаписи --------------------------------------
 
     async def _my_payload(self, tg_id: int) -> list[tuple]:
@@ -944,27 +956,33 @@ class BotApp:
 
     async def _send_watchlist(self, message: Message, tg_id: int) -> None:
         watches = self.db.list_watches(tg_id, "pending")
+        retries = self.db.list_spot_retries(tg_id, "pending")
         await message.answer(
             ui.watchlist_text(
                 watches,
+                retries,
                 self.config.tzinfo,
                 self.config.booking_lead_days,
                 self.config.booking_open_time,
+                self.config.spot_retry_hours,
             ),
-            reply_markup=ui.watchlist_kb(watches),
+            reply_markup=ui.watchlist_kb(watches, retries),
         )
 
     async def _edit_watchlist(self, callback: CallbackQuery) -> None:
         watches = self.db.list_watches(callback.from_user.id, "pending")
+        retries = self.db.list_spot_retries(callback.from_user.id, "pending")
         await self._safe_edit(
             callback.message,
             ui.watchlist_text(
                 watches,
+                retries,
                 self.config.tzinfo,
                 self.config.booking_lead_days,
                 self.config.booking_open_time,
+                self.config.spot_retry_hours,
             ),
-            ui.watchlist_kb(watches),
+            ui.watchlist_kb(watches, retries),
         )
 
     async def cmd_watch(self, message: Message, state: FSMContext) -> None:

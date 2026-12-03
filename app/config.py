@@ -71,6 +71,7 @@ class Config:
     semester_end: date | None = None
     plan_reminder_time: time = time(12, 0)
     daily_digest_time: time = time(20, 0)
+    spot_retry_hours: int = 2
 
     @property
     def tzinfo(self) -> ZoneInfo:
@@ -96,4 +97,5 @@ def load_config() -> Config:
         semester_end=_env_date("SEMESTER_END", "2026-12-26"),
         plan_reminder_time=_env_time("PLAN_REMINDER_TIME", "12:00"),
         daily_digest_time=_env_time("DAILY_DIGEST_TIME", "20:00"),
+        spot_retry_hours=max(0, _env_int("SPOT_RETRY_HOURS", 2)),
     )
