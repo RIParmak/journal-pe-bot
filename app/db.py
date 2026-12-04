@@ -242,6 +242,18 @@ class Database:
                     ON spot_retries (status, next_check_at);
                 CREATE INDEX IF NOT EXISTS idx_spot_retries_tg
                     ON spot_retries (tg_id, status);
+
+                CREATE TABLE IF NOT EXISTS screen_messages (
+                    tg_id      INTEGER PRIMARY KEY,
+                    message_id INTEGER NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS menu_messages (
+                    tg_id      INTEGER PRIMARY KEY,
+                    message_id INTEGER NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
                 """
             )
             columns = {
@@ -279,6 +291,8 @@ class Database:
                 self._conn.execute("DELETE FROM plan_settings WHERE tg_id = ?", (tg_id,))
                 self._conn.execute("DELETE FROM notices WHERE tg_id = ?", (tg_id,))
                 self._conn.execute("DELETE FROM spot_retries WHERE tg_id = ?", (tg_id,))
+                self._conn.execute("DELETE FROM screen_messages WHERE tg_id = ?", (tg_id,))
+                self._conn.execute("DELETE FROM menu_messages WHERE tg_id = ?", (tg_id,))
             self._conn.execute(
                 """
                 INSERT INTO users (tg_id, login, password_enc, created_at, updated_at)
@@ -299,6 +313,8 @@ class Database:
             self._conn.execute("DELETE FROM plan_settings WHERE tg_id = ?", (tg_id,))
             self._conn.execute("DELETE FROM notices WHERE tg_id = ?", (tg_id,))
             self._conn.execute("DELETE FROM spot_retries WHERE tg_id = ?", (tg_id,))
+            self._conn.execute("DELETE FROM screen_messages WHERE tg_id = ?", (tg_id,))
+            self._conn.execute("DELETE FROM menu_messages WHERE tg_id = ?", (tg_id,))
             self._conn.execute("DELETE FROM users WHERE tg_id = ?", (tg_id,))
             self._conn.commit()
 
@@ -575,6 +591,68 @@ class Database:
                     sent_at = excluded.sent_at
                 """,
                 (tg_id, notice_date, kind, _utc_now()),
+            )
+            self._conn.commit()
+
+    # --- последнее сообщение-экран -------------------------------------
+
+    def get_screen_message(self, tg_id: int) -> int | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT message_id FROM screen_messages WHERE tg_id = ?",
+                (tg_id,),
+            ).fetchone()
+        return int(row["message_id"]) if row else None
+
+    def set_screen_message(self, tg_id: int, message_id: int) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO screen_messages (tg_id, message_id, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT (tg_id) DO UPDATE SET
+                    message_id = excluded.message_id,
+                    updated_at = excluded.updated_at
+                """,
+                (tg_id, message_id, _utc_now()),
+            )
+            self._conn.commit()
+
+    def clear_screen_message(self, tg_id: int) -> None:
+        with self._lock:
+            self._conn.execute(
+                "DELETE FROM screen_messages WHERE tg_id = ?", (tg_id,)
+            )
+            self._conn.commit()
+
+    # --- последнее меню (якорь клавиатуры) -----------------------------
+
+    def get_menu_message(self, tg_id: int) -> int | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT message_id FROM menu_messages WHERE tg_id = ?",
+                (tg_id,),
+            ).fetchone()
+        return int(row["message_id"]) if row else None
+
+    def set_menu_message(self, tg_id: int, message_id: int) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO menu_messages (tg_id, message_id, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT (tg_id) DO UPDATE SET
+                    message_id = excluded.message_id,
+                    updated_at = excluded.updated_at
+                """,
+                (tg_id, message_id, _utc_now()),
+            )
+            self._conn.commit()
+
+    def clear_menu_message(self, tg_id: int) -> None:
+        with self._lock:
+            self._conn.execute(
+                "DELETE FROM menu_messages WHERE tg_id = ?", (tg_id,)
             )
             self._conn.commit()
 

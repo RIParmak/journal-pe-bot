@@ -434,6 +434,32 @@ class DatabaseTests(unittest.TestCase):
         self.db.set_plan_enabled(1, False)
         self.assertEqual(self.db.list_spot_retries(1, "pending"), [])
 
+    def test_screen_message(self) -> None:
+        self.db.set_screen_message(1, 100)
+        self.assertEqual(self.db.get_screen_message(1), 100)
+        self.db.set_screen_message(1, 200)
+        self.assertEqual(self.db.get_screen_message(1), 200)
+        self.db.clear_screen_message(1)
+        self.assertIsNone(self.db.get_screen_message(1))
+
+        self.db.upsert_user(1, "s1", "enc")
+        self.db.set_screen_message(1, 300)
+        self.db.delete_user(1)
+        self.assertIsNone(self.db.get_screen_message(1))
+
+    def test_menu_message(self) -> None:
+        self.db.set_menu_message(1, 100)
+        self.assertEqual(self.db.get_menu_message(1), 100)
+        self.db.set_menu_message(1, 200)
+        self.assertEqual(self.db.get_menu_message(1), 200)
+        self.db.clear_menu_message(1)
+        self.assertIsNone(self.db.get_menu_message(1))
+
+        self.db.upsert_user(1, "s1", "enc")
+        self.db.set_menu_message(1, 300)
+        self.db.delete_user(1)
+        self.assertIsNone(self.db.get_menu_message(1))
+
 
 if __name__ == "__main__":
     unittest.main()

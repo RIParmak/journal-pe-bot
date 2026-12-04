@@ -15,7 +15,14 @@ from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.filters import Command, CommandStart, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import BotCommand, CallbackQuery, ErrorEvent, Message, ReplyKeyboardRemove
+from aiogram.types import (
+    BotCommand,
+    CallbackQuery,
+    ErrorEvent,
+    Message,
+    ReplyKeyboardMarkup,
+    ReplyKeyboardRemove,
+)
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
 from . import ui
@@ -100,6 +107,7 @@ class BotApp:
             await self.bot.set_my_commands(
                 [
                     BotCommand(command="schedule", description="Расписание на неделю"),
+                    BotCommand(command="tomorrow", description="Расписание на завтра"),
                     BotCommand(command="my", description="Мои записи"),
                     BotCommand(command="plan", description="План автозаписи"),
                     BotCommand(command="watch", description="Разовые автозаписи"),
@@ -138,6 +146,7 @@ class BotApp:
         router.message.register(self.cmd_cancel, Command("cancel"))
         router.message.register(self.cmd_help, Command("help"))
         router.message.register(self.cmd_schedule, Command("schedule"))
+        router.message.register(self.cmd_tomorrow, Command("tomorrow"))
         router.message.register(self.cmd_my, Command("my"))
         router.message.register(self.cmd_plan, Command("plan"))
         router.message.register(self.cmd_watch, Command("watch"))
@@ -147,6 +156,7 @@ class BotApp:
         router.message.register(self.on_password, StateFilter(Login.password))
 
         router.message.register(self.on_menu_schedule, StateFilter(None), F.text == ui.MENU_SCHEDULE)
+        router.message.register(self.on_menu_tomorrow, StateFilter(None), F.text == ui.MENU_TOMORROW)
         router.message.register(self.on_menu_my, StateFilter(None), F.text == ui.MENU_MY)
         router.message.register(self.on_menu_plan, StateFilter(None), F.text == ui.MENU_PLAN)
         router.message.register(self.on_menu_watch, StateFilter(None), F.text == ui.MENU_WATCH)
@@ -196,16 +206,60 @@ class BotApp:
             self.config.tzinfo,
         )
 
+    def _track_screen(self, message: Message | None, is_menu: bool = False) -> None:
+        if message is None:
+            return
+        chat = getattr(message, "chat", None)
+        message_id = getattr(message, "message_id", None)
+        if chat is None or not message_id:
+            return
+        if is_menu:
+            self.db.set_menu_message(chat.id, int(message_id))
+        else:
+            self.db.set_screen_message(chat.id, int(message_id))
+
+    async def _send_screen(
+        self, message: Message, text: str, keyboard=None
+    ) -> Message | None:
+        tg_id = message.chat.id
+        is_menu = isinstance(keyboard, ReplyKeyboardMarkup)
+        previous_screen = self.db.get_screen_message(tg_id)
+        previous_menu = self.db.get_menu_message(tg_id) if is_menu else None
+        try:
+            sent = await message.answer(text, reply_markup=keyboard)
+        except TelegramAPIError:
+            return None
+        self._track_screen(sent, is_menu=is_menu)
+        stale: list[int] = []
+        if previous_screen is not None and previous_screen != sent.message_id:
+            stale.append(previous_screen)
+        if previous_menu is not None and previous_menu != sent.message_id:
+            stale.append(previous_menu)
+        for stale_id in dict.fromkeys(stale):
+            try:
+                await self.bot.delete_message(tg_id, stale_id)
+            except TelegramAPIError:
+                pass
+        if message.from_user is not None and not message.from_user.is_bot:
+            try:
+                await message.delete()
+            except TelegramAPIError:
+                pass
+        return sent
+
     async def _safe_edit(self, message: Message | None, text: str, keyboard=None) -> None:
         if message is None:
             return
         try:
             await message.edit_text(text, reply_markup=keyboard)
+            self._track_screen(message)
         except TelegramBadRequest as exc:
             if "message is not modified" in str(exc):
+                self._track_screen(message)
                 return
             try:
-                await message.answer(text, reply_markup=keyboard)
+                sent = await message.answer(text, reply_markup=keyboard)
+                self._track_screen(sent)
             except TelegramAPIError:
                 pass
         except TelegramAPIError:
@@ -214,9 +268,10 @@ class BotApp:
     async def _require_user_message(self, message: Message) -> User | None:
         user = self.db.get_user(message.from_user.id)
         if user is None:
-            await message.answer(
+            await self._send_screen(
+                message,
                 "Сначала войдите в аккаунт: /start",
-                reply_markup=ReplyKeyboardRemove(),
+                ReplyKeyboardRemove(),
             )
         return user
 
@@ -241,12 +296,13 @@ class BotApp:
         if isinstance(target, CallbackQuery):
             await self._safe_edit(target.message, text, ui.simple_back_kb())
         else:
-            await target.answer(text, reply_markup=ui.simple_back_kb())
+            await self._send_screen(target, text, ui.simple_back_kb())
 
     async def _send_menu(self, message: Message, login: str) -> None:
-        await message.answer(
+        await self._send_screen(
+            message,
             ui.main_menu_text(login, self.config.dry_run),
-            reply_markup=ui.main_menu_kb(),
+            ui.main_menu_kb(),
         )
 
     @staticmethod
@@ -265,42 +321,50 @@ class BotApp:
             await self._send_menu(message, user.login)
             return
         await state.set_state(Login.login)
-        await message.answer(
+        await self._send_screen(
+            message,
             "<b>🔐 Вход в journal.unn.ru</b>\n\n"
             "Введите логин (номер зачётки), например <code>s12345678</code>.\n\n"
             "Пароль будет запрошен следующим шагом и удалён из чата сразу "
             "после прочтения.",
-            reply_markup=ReplyKeyboardRemove(),
+            ReplyKeyboardRemove(),
         )
 
     async def cmd_cancel(self, message: Message, state: FSMContext) -> None:
         await state.clear()
         user = self.db.get_user(message.from_user.id)
         if user is not None:
-            await message.answer("Действие отменено.", reply_markup=ui.main_menu_kb())
+            await self._send_screen(
+                message, "Действие отменено.", ui.main_menu_kb()
+            )
         else:
-            await message.answer("Ввод отменён. Чтобы войти, отправьте /start.")
+            await self._send_screen(
+                message, "Ввод отменён. Чтобы войти, отправьте /start."
+            )
 
     async def cmd_help(self, message: Message) -> None:
         user = self.db.get_user(message.from_user.id)
-        await message.answer(
+        await self._send_screen(
+            message,
             ui.help_text(),
-            reply_markup=ui.main_menu_kb() if user is not None else None,
+            ui.main_menu_kb() if user is not None else None,
         )
 
     async def on_login(self, message: Message, state: FSMContext) -> None:
         text = (message.text or "").strip()
         if not re.fullmatch(r"[A-Za-z0-9._-]{3,50}", text):
-            await message.answer(
+            await self._send_screen(
+                message,
                 "Логин должен состоять из латинских букв, цифр, точки, дефиса "
-                "или подчёркивания (3–50 символов). Попробуйте ещё раз:"
+                "или подчёркивания (3–50 символов). Попробуйте ещё раз:",
             )
             return
         await state.update_data(login=text)
         await state.set_state(Login.password)
-        await message.answer(
+        await self._send_screen(
+            message,
             "🔑 Введите пароль.\n\n"
-            "Сообщение с паролем будет сразу удалено из чата."
+            "Сообщение с паролем будет сразу удалено из чата.",
         )
 
     async def on_password(self, message: Message, state: FSMContext) -> None:
@@ -314,13 +378,17 @@ class BotApp:
         login = data.get("login")
         if not login:
             await state.clear()
-            await message.answer("Начните заново: /start")
+            await self._send_screen(message, "Начните заново: /start")
             return
         if not password:
-            await message.answer("Пароль не распознан. Введите его текстом.")
+            await self._send_screen(
+                message, "Пароль не распознан. Введите его текстом."
+            )
             return
 
-        status = await message.answer("⏳ Проверяю вход...")
+        status = await self._send_screen(message, "⏳ Проверяю вход...")
+        if status is None:
+            return
         client = JournalClient(
             login,
             password,
@@ -355,18 +423,39 @@ class BotApp:
 
     async def cmd_schedule(self, message: Message, state: FSMContext) -> None:
         if await state.get_state() is not None:
-            await message.answer("Сначала завершите вход или отправьте /cancel.")
+            await self._send_screen(
+                message, "Сначала завершите вход или отправьте /cancel."
+            )
             return
         user = await self._require_user_message(message)
         if user is None:
             return
         await self._send_week(message, self._current_monday())
 
+    async def cmd_tomorrow(self, message: Message, state: FSMContext) -> None:
+        if await state.get_state() is not None:
+            await self._send_screen(
+                message, "Сначала завершите вход или отправьте /cancel."
+            )
+            return
+        user = await self._require_user_message(message)
+        if user is None:
+            return
+        tomorrow = now_msk(self.config.tzinfo).date() + timedelta(days=1)
+        await self._send_day(message, tomorrow)
+
     async def on_menu_schedule(self, message: Message) -> None:
         user = await self._require_user_message(message)
         if user is None:
             return
         await self._send_week(message, self._current_monday())
+
+    async def on_menu_tomorrow(self, message: Message) -> None:
+        user = await self._require_user_message(message)
+        if user is None:
+            return
+        tomorrow = now_msk(self.config.tzinfo).date() + timedelta(days=1)
+        await self._send_day(message, tomorrow)
 
     async def _send_week(self, message: Message, monday: date) -> None:
         try:
@@ -375,9 +464,24 @@ class BotApp:
         except (AuthError, JournalError) as exc:
             await self._journal_fail(message, exc)
             return
-        await message.answer(
+        await self._send_screen(
+            message,
             ui.week_text(monday, lessons),
-            reply_markup=ui.week_kb(monday, lessons, self._current_monday()),
+            ui.week_kb(monday, lessons, self._current_monday()),
+        )
+
+    async def _send_day(self, message: Message, day: date) -> None:
+        try:
+            client = self.get_client(message.from_user.id)
+            lessons = await asyncio.to_thread(client.schedule, week_start(day))
+        except (AuthError, JournalError) as exc:
+            await self._journal_fail(message, exc)
+            return
+        day_lessons = [lesson for lesson in lessons if lesson.date == day]
+        await self._send_screen(
+            message,
+            ui.day_text(day, day_lessons),
+            ui.day_kb(day, day_lessons),
         )
 
     async def cb_week(self, callback: CallbackQuery) -> None:
@@ -929,7 +1033,9 @@ class BotApp:
 
     async def cmd_my(self, message: Message, state: FSMContext) -> None:
         if await state.get_state() is not None:
-            await message.answer("Сначала завершите вход или отправьте /cancel.")
+            await self._send_screen(
+                message, "Сначала завершите вход или отправьте /cancel."
+            )
             return
         user = await self._require_user_message(message)
         if user is None:
@@ -939,7 +1045,9 @@ class BotApp:
         except (AuthError, JournalError) as exc:
             await self._journal_fail(message, exc)
             return
-        await message.answer(ui.my_text(entries), reply_markup=ui.my_kb(entries))
+        await self._send_screen(
+            message, ui.my_text(entries), ui.my_kb(entries)
+        )
 
     async def cb_my(self, callback: CallbackQuery) -> None:
         await callback.answer()
@@ -959,7 +1067,8 @@ class BotApp:
     async def _send_watchlist(self, message: Message, tg_id: int) -> None:
         watches = self.db.list_watches(tg_id, "pending")
         retries = self.db.list_spot_retries(tg_id, "pending")
-        await message.answer(
+        await self._send_screen(
+            message,
             ui.watchlist_text(
                 watches,
                 retries,
@@ -968,7 +1077,7 @@ class BotApp:
                 self.config.booking_open_time,
                 self.config.spot_retry_hours,
             ),
-            reply_markup=ui.watchlist_kb(watches, retries),
+            keyboard=ui.watchlist_kb(watches, retries),
         )
 
     async def _edit_watchlist(self, callback: CallbackQuery) -> None:
@@ -989,7 +1098,9 @@ class BotApp:
 
     async def cmd_watch(self, message: Message, state: FSMContext) -> None:
         if await state.get_state() is not None:
-            await message.answer("Сначала завершите вход или отправьте /cancel.")
+            await self._send_screen(
+                message, "Сначала завершите вход или отправьте /cancel."
+            )
             return
         user = await self._require_user_message(message)
         if user is None:
@@ -1096,9 +1207,10 @@ class BotApp:
     async def _send_plan(self, message: Message, tg_id: int) -> None:
         entries = self.db.list_plan_entries(tg_id)
         enabled = self.db.get_plan_enabled(tg_id)
-        await message.answer(
+        await self._send_screen(
+            message,
             ui.plan_text(entries, enabled, self.config.booking_lead_days),
-            reply_markup=ui.plan_kb(entries, enabled),
+            keyboard=ui.plan_kb(entries, enabled),
         )
 
     async def _edit_plan(self, callback: CallbackQuery) -> None:
@@ -1112,7 +1224,9 @@ class BotApp:
 
     async def cmd_plan(self, message: Message, state: FSMContext) -> None:
         if await state.get_state() is not None:
-            await message.answer("Сначала завершите вход или отправьте /cancel.")
+            await self._send_screen(
+                message, "Сначала завершите вход или отправьте /cancel."
+            )
             return
         user = await self._require_user_message(message)
         if user is None:
@@ -1394,11 +1508,14 @@ class BotApp:
     async def cmd_logout(self, message: Message, state: FSMContext) -> None:
         user = self.db.get_user(message.from_user.id)
         if user is None:
-            await message.answer("Аккаунт не найден. Отправьте /start, чтобы войти.")
+            await self._send_screen(
+                message, "Аккаунт не найден. Отправьте /start, чтобы войти."
+            )
             return
-        await message.answer(
+        await self._send_screen(
+            message,
             "Удалить сохранённые логин и пароль, а также все автозаписи?",
-            reply_markup=ui.logout_confirm_kb(),
+            keyboard=ui.logout_confirm_kb(),
         )
 
     async def cb_logout(self, callback: CallbackQuery) -> None:
@@ -1423,9 +1540,10 @@ class BotApp:
             callback.message,
             "✅ Аккаунт удалён из бота.\n\nЛогин, пароль и автозаписи удалены.",
         )
-        await callback.message.answer(
+        await self._send_screen(
+            callback.message,
             "Чтобы войти снова, отправьте /start.",
-            reply_markup=ReplyKeyboardRemove(),
+            ReplyKeyboardRemove(),
         )
 
     async def cb_noop(self, callback: CallbackQuery) -> None:
@@ -1447,10 +1565,13 @@ class BotApp:
 
     async def on_unknown(self, message: Message) -> None:
         if self.db.get_user(message.from_user.id) is not None:
-            await message.answer(
+            await self._send_screen(
+                message,
                 "Не понял команду. Используйте меню или /help.",
-                reply_markup=ui.main_menu_kb(),
+                keyboard=ui.main_menu_kb(),
             )
         else:
-            await message.answer("Отправьте /start, чтобы войти в аккаунт.")
+            await self._send_screen(
+                message, "Отправьте /start, чтобы войти в аккаунт."
+            )
 

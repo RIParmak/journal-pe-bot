@@ -21,6 +21,7 @@ from .journal import (
 from .timeutils import lesson_open_datetime, lesson_start_datetime, now_msk
 
 MENU_SCHEDULE = "📅 Расписание"
+MENU_TOMORROW = "📅 На завтра"
 MENU_MY = "📌 Мои записи"
 MENU_PLAN = "🗓 План записи"
 MENU_WATCH = "⏰ Автозапись"
@@ -106,6 +107,7 @@ def help_text() -> str:
         "<b>ℹ️ Помощь</b>\n\n"
         "<b>Команды</b>\n"
         "/schedule — расписание на текущую неделю\n"
+        "/tomorrow — расписание на завтра\n"
         "/my — мои записи\n"
         "/plan — недельный план автозаписи\n"
         "/watch — разовая автозапись на конкретную пару\n"
@@ -146,11 +148,12 @@ def help_text() -> str:
 def main_menu_kb() -> ReplyKeyboardMarkup:
     builder = ReplyKeyboardBuilder()
     builder.button(text=MENU_SCHEDULE)
+    builder.button(text=MENU_TOMORROW)
     builder.button(text=MENU_PLAN)
     builder.button(text=MENU_MY)
     builder.button(text=MENU_WATCH)
     builder.button(text=MENU_HELP)
-    builder.adjust(2, 2, 1)
+    builder.adjust(2, 2, 2)
     return builder.as_markup(
         resize_keyboard=True,
         input_field_placeholder="Выберите действие",
